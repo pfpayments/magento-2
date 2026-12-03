@@ -520,8 +520,18 @@ class TransactionService extends AbstractTransactionService
         $gdprEnabled = $this->isGdprEnabled($quote->getStoreId());
         $context->billingAddress = $this->convertBillingAddress($quote, $gdprEnabled);
         $context->shippingAddress = $this->convertShippingAddress($quote, $gdprEnabled);
-        $context->personalDetails = $this->buildPersonalDetails($quote, $gdprEnabled);
-        $context->companyDetails = $this->buildCompanyDetails($quote, $gdprEnabled);
+        $context->billingPersonalDetails = $this->buildPersonalDetails($quote, $gdprEnabled);
+        $context->billingCompanyDetails = $this->buildCompanyDetails($quote, $gdprEnabled);
+
+        // Set both shipping details together: once either is set, the gateway
+        // uses only the shipping pair for the shipping address and never falls
+        // back to the billing name/company. Quote::getShippingAddress() returns
+        // an empty address even on virtual quotes, so check isVirtual() too.
+        if (!$quote->isVirtual() && $quote->getShippingAddress()) {
+            $context->shippingPersonalDetails = $this->buildShippingPersonalDetails($quote, $gdprEnabled);
+            $context->shippingCompanyDetails = $this->buildShippingCompanyDetails($quote, $gdprEnabled);
+        }
+
         $context->customerId = (string) ($quote->getCustomerId() ?? '');
         $context->customersPresence = CustomersPresence::VIRTUAL_PRESENT;
         $context->autoConfirmationEnabled = false;
@@ -719,6 +729,78 @@ class TransactionService extends AbstractTransactionService
         return new CompanyDetails(
             organizationName: $organizationName,
             salesTaxNumber: $salesTaxNumber,
+        );
+    }
+
+    /**
+     * Builds the shipping recipient's personal identity details from the
+     * quote's shipping address (WAL-501325), so a shipping address with a
+     * different person than the billing address keeps its own name.
+     *
+     * Under GDPR mode, identity is withheld pre-confirmation just like
+     * {@see self::buildPersonalDetails()}. This must return null together
+     * with {@see self::buildShippingCompanyDetails()} so the gateway falls
+     * back to $context->billingPersonalDetails, which under GDPR carries at
+     * most the gender.
+     *
+     * @param Quote $quote
+     * @param bool $gdprEnabled
+     * @return PersonalDetails|null
+     */
+    private function buildShippingPersonalDetails(Quote $quote, bool $gdprEnabled): ?PersonalDetails
+    {
+        if ($gdprEnabled) {
+            return null;
+        }
+
+        $shippingAddress = $quote->getShippingAddress();
+        if (!$shippingAddress) {
+            return null;
+        }
+
+        return new PersonalDetails(
+            dateOfBirth: $this->parseDateOfBirth(
+                $this->getDateOfBirth($quote->getCustomerDob(), $quote->getCustomerId())
+            ),
+            emailAddress: $this->getCustomerEmailAddress(
+                $quote->getCustomerEmail(),
+                $quote->getCustomerId()
+            ),
+            familyName: $this->helper->fixLength($this->helper->removeLinebreaks($shippingAddress->getLastname()), 100),
+            gender: $this->resolveGender($quote->getCustomerGender(), $quote->getCustomerId()),
+            givenName: $this->helper->fixLength($this->helper->removeLinebreaks($shippingAddress->getFirstname()), 100),
+            salutation: $this->helper->fixLength($this->helper->removeLinebreaks($shippingAddress->getPrefix()), 20),
+        );
+    }
+
+    /**
+     * Builds the shipping recipient's company identity details from the
+     * quote's shipping address (WAL-501325).
+     *
+     * Under GDPR mode, the organization name is withheld pre-confirmation
+     * just like {@see self::buildCompanyDetails()}. This must return null
+     * together with {@see self::buildShippingPersonalDetails()} so the
+     * gateway falls back to $context->billingCompanyDetails, which under GDPR
+     * carries at most the sales tax number.
+     *
+     * @param Quote $quote
+     * @param bool $gdprEnabled
+     * @return CompanyDetails|null
+     */
+    private function buildShippingCompanyDetails(Quote $quote, bool $gdprEnabled): ?CompanyDetails
+    {
+        if ($gdprEnabled) {
+            return null;
+        }
+
+        $shippingAddress = $quote->getShippingAddress();
+        if (!$shippingAddress) {
+            return null;
+        }
+
+        return new CompanyDetails(
+            organizationName: $this->helper->fixLength($this->helper->removeLinebreaks($shippingAddress->getCompany()), 100),
+            salesTaxNumber: $this->getTaxNumber($quote->getCustomerTaxvat(), $quote->getCustomerId()),
         );
     }
 
